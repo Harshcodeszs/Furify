@@ -70,7 +70,7 @@ class PwaTests(unittest.TestCase):
         manifest = client.get("/manifest.json")
         self.assertEqual(manifest.status_code, 200)
         self.assertEqual(manifest.json()["display"], "standalone")
-        self.assertEqual(manifest.json()["start_url"], "/")
+        self.assertEqual(manifest.json()["start_url"], "/identifyfur.html")
 
     def test_manifest_icons_are_real_pngs_of_the_declared_sizes(self):
         manifest = json.loads((FRONTEND / "manifest.json").read_text(encoding="utf-8"))

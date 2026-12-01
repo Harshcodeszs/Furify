@@ -61,6 +61,7 @@ supabase: Client = create_client(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY)
 
 # --- SETTINGS ---
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_IMAGE_PIXELS = 25_000_000  # reject oversized images before decoding
 CONFIDENCE_THRESHOLD = 0.35
 MIN_GAP = 0.15
 GUEST_SCAN_LIMIT = 3
@@ -157,9 +158,8 @@ def guest_scans_used(guest_device_id: str) -> int:
         )
         return result.count or 0
     except Exception as err:
-        # Fails open so a database hiccup doesn't block every guest.
         print(f"Guest limit check failed: {err}")
-        return 0
+        raise HTTPException(status_code=503, detail="Scan service temporarily unavailable. Please try again.")
 
 
 import uuid
@@ -195,6 +195,7 @@ def save_scan(user_id, guest_device_id, scan_source, top3, image_bytes, image_fo
             
     except Exception as upload_err:
         print(f"Image storage upload error: {upload_err}")
+        raise HTTPException(status_code=503, detail="Could not save this scan. Please try again.")
 
     try:
         inserted = supabase.table("scan").insert({
@@ -205,7 +206,7 @@ def save_scan(user_id, guest_device_id, scan_source, top3, image_bytes, image_fo
         }).execute()
         
         if not inserted.data:
-            return
+            raise RuntimeError("Scan insert returned no row")
 
         scan_id = inserted.data[0]["scan_id"]
 
@@ -228,10 +229,12 @@ def save_scan(user_id, guest_device_id, scan_source, top3, image_bytes, image_fo
             for rank, m in enumerate(top3, start=1)
             if m["breed"] in id_by_name
         ]
-        if rows:
-            supabase.table("scan_result").insert(rows).execute()
+        if not rows:
+            raise RuntimeError("No breed results could be saved")
+        supabase.table("scan_result").insert(rows).execute()
     except Exception as err:
         print(f"Database logging error: {err}")
+        raise HTTPException(status_code=503, detail="Could not save this scan. Please try again.")
 
 
 
@@ -283,6 +286,8 @@ def predict(
     detected_format = "JPEG"  # Default safe fallback
     try:
         pil_image = Image.open(io.BytesIO(image_bytes))
+        if pil_image.size[0] * pil_image.size[1] > MAX_IMAGE_PIXELS:
+            return {"status": "error", "message": "Image dimensions are too large (maximum 25 megapixels)."}
         pil_image.load()
         if pil_image.format:
             detected_format = pil_image.format.upper()
