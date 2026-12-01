@@ -23,6 +23,19 @@ test("all existing routes load the same shell without removing their website nav
   assert.match(read("index.html"), /viewport-fit=cover/);
 });
 
+test("each page loads its behavior scripts only once", () => {
+  for (const name of pageNames) {
+    const html = read(`${name}.html`);
+    const scripts = name === "history"
+      ? ["js/auth.js", "js/api.js", "js/pages/history.js"]
+      : ["js/auth.js"];
+    for (const script of scripts) {
+      const occurrences = html.split(`src="${script}"`).length - 1;
+      assert.equal(occurrences, 1, `${name}.html loads ${script} ${occurrences} times`);
+    }
+  }
+});
+
 test("shell CSS is isolated to installed mode and accommodates safe areas", () => {
   const css = read("css/pwa-shell.css");
   assert.match(css, /@media\s*\(display-mode:\s*standalone\)/);

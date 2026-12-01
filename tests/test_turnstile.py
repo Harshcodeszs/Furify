@@ -2,6 +2,7 @@
 
 import ast
 import io
+import uuid
 from pathlib import Path
 from typing import Optional
 import unittest
@@ -21,7 +22,7 @@ def load_prediction_code():
     functions = [
         node for node in tree.body
         if isinstance(node, ast.FunctionDef)
-        and node.name in ("verify_turnstile", "predict")
+        and node.name in ("verify_turnstile", "predict", "guest_scans_used", "save_scan")
     ]
     namespace = {
         "app": FastAPI(), "File": File, "Form": Form, "Header": Header,
@@ -29,8 +30,12 @@ def load_prediction_code():
         "Optional": Optional, "httpx": httpx, "io": io, "Image": Image,
         "CLOUDFLARE_SECRET_KEY": "offline-test-secret",
         "MAX_UPLOAD_BYTES": 10 * 1024 * 1024,
+        "MAX_IMAGE_PIXELS": 25_000_000,
         "VALID_SCAN_SOURCES": ("Camera", "Upload"),
         "resolve_user_id": Mock(return_value="test-user"),
+        "supabase": Mock(),
+        "uuid": uuid,
+        "FORMATS": {"JPEG": (".jpg", "image/jpeg")},
     }
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
@@ -90,6 +95,18 @@ class TurnstileTests(unittest.TestCase):
             "secret": "offline-test-secret", "response": "fresh-token",
         })
 
+    def test_oversized_dimensions_are_rejected_before_decoding(self):
+        image = Mock(size=(5001, 5000), format="JPEG")
+        image.load.side_effect = RuntimeError("decode must not run for oversized images")
+        with patch.object(Image, "open", return_value=image), patch.object(
+            httpx, "post", return_value=self.cloudflare_response({"success": True})
+        ):
+            response = self.submit("fresh-token")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "error")
+        self.assertIn("25 megapixels", response.json()["message"])
+        image.load.assert_not_called()
+
     def test_missing_secret_fails_closed(self):
         self.code["CLOUDFLARE_SECRET_KEY"] = None
         with patch.object(httpx, "post") as post:
@@ -117,6 +134,79 @@ class TurnstileTests(unittest.TestCase):
     def test_malformed_response_fails_closed(self):
         with patch.object(httpx, "post", return_value=self.cloudflare_response([])):
             self.assertIs(self.code["verify_turnstile"]("token"), False)
+
+
+class GuestQuotaTests(unittest.TestCase):
+    def test_database_failure_does_not_reset_guest_scan_count(self):
+        code = load_prediction_code()
+        code["supabase"].table.return_value.select.return_value.eq.return_value.execute.side_effect = RuntimeError(
+            "database unavailable"
+        )
+        with self.assertRaises(HTTPException) as caught:
+            code["guest_scans_used"]("guest_test")
+        self.assertEqual(caught.exception.status_code, 503)
+
+
+class ScanSaveTests(unittest.TestCase):
+    def setUp(self):
+        self.code = load_prediction_code()
+        self.supabase = self.code["supabase"]
+
+    def save(self):
+        return self.code["save_scan"](
+            "test-user", None, "Upload",
+            [{"breed": "Beagle", "confidence": 0.8}],
+            b"image-bytes",
+        )
+
+    def test_successful_scan_still_saves_photo_and_breed_result(self):
+        self.supabase.storage.from_.return_value.upload.return_value.path = "test-user/photo.jpg"
+        scan = Mock()
+        scan.insert.return_value.execute.return_value.data = [{"scan_id": "scan-1"}]
+        breed = Mock()
+        breed.select.return_value.in_.return_value.execute.return_value.data = [
+            {"breed_name": "Beagle", "breed_id": "breed-1"}
+        ]
+        results = Mock()
+        self.supabase.table.side_effect = lambda name: {
+            "scan": scan, "breed": breed, "scan_result": results
+        }[name]
+        self.save()
+        self.assertEqual(scan.insert.call_args.args[0]["image_path"], "test-user/photo.jpg")
+        self.assertEqual(results.insert.call_args.args[0], [
+            {"scan_id": "scan-1", "breed_id": "breed-1", "confidence_score": 80.0, "rank": 1}
+        ])
+
+    def test_failed_upload_does_not_report_a_saved_scan(self):
+        self.supabase.storage.from_.return_value.upload.side_effect = RuntimeError("storage unavailable")
+        with self.assertRaises(HTTPException) as caught:
+            self.save()
+        self.assertEqual(caught.exception.status_code, 503)
+        self.supabase.table.assert_not_called()
+
+    def test_missing_scan_row_does_not_report_a_saved_scan(self):
+        self.supabase.storage.from_.return_value.upload.return_value.path = "test-user/photo.jpg"
+        self.supabase.table.return_value.insert.return_value.execute.return_value.data = []
+        with self.assertRaises(HTTPException) as caught:
+            self.save()
+        self.assertEqual(caught.exception.status_code, 503)
+
+    def test_failed_scan_results_do_not_report_a_saved_scan(self):
+        self.supabase.storage.from_.return_value.upload.return_value.path = "test-user/photo.jpg"
+        scan = Mock()
+        scan.insert.return_value.execute.return_value.data = [{"scan_id": "scan-1"}]
+        breed = Mock()
+        breed.select.return_value.in_.return_value.execute.return_value.data = [
+            {"breed_name": "Beagle", "breed_id": "breed-1"}
+        ]
+        results = Mock()
+        results.insert.return_value.execute.side_effect = RuntimeError("results unavailable")
+        self.supabase.table.side_effect = lambda name: {
+            "scan": scan, "breed": breed, "scan_result": results
+        }[name]
+        with self.assertRaises(HTTPException) as caught:
+            self.save()
+        self.assertEqual(caught.exception.status_code, 503)
 
 
 if __name__ == "__main__":

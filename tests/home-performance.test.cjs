@@ -4,7 +4,7 @@ const { join } = require("node:path");
 const { test } = require("node:test");
 const vm = require("node:vm");
 
-const source = readFileSync(join(__dirname, "../frontend/js/pages/home.js"), "utf8");
+const source = readFileSync(join(__dirname, "../frontend/js/pages/home.js"), "utf8").replace(/\r\n/g, "\n");
 const start = source.indexOf("function syncHeroVideoMotion(");
 const end = source.indexOf("\n  const heroVideo", start);
 const context = vm.createContext({});
@@ -36,11 +36,10 @@ test("autoplay rejection does not break the page", async () => {
 });
 
 const stageStart = source.indexOf("function dogStageVisibility(");
-const stageEnd = source.indexOf("\n  }\n", stageStart) + "\n  }".length;
+const stageClose = source.indexOf("\n  }\n", stageStart);
 const stageContext = vm.createContext({});
-if (stageStart !== -1 && stageEnd >= stageStart) {
-  vm.runInContext(source.slice(stageStart, stageEnd), stageContext);
-}
+assert.ok(stageStart !== -1 && stageClose !== -1, "dogStageVisibility source must be found");
+vm.runInContext(source.slice(stageStart, stageClose + "\n  }".length), stageContext);
 
 test("desktop dog stage starts intro when enough of the section enters the viewport", () => {
   // A normal desktop scroll can leave only part of the stage in view.
