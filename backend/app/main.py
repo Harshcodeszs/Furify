@@ -174,8 +174,10 @@ def save_scan(user_id, guest_device_id, scan_source, top3, image_bytes, image_fo
     """Saves one scan row, uploads raw verified image bytes securely using Pillow's detected format."""
     image_path = None
     try:
-        # Use verified server-side format instead of client-supplied headers
-        ext, content_type = FORMATS.get(image_format, (".jpg", "image/jpeg"))
+        # Reject unexpected formats instead of silently coercing to JPEG.
+        if image_format not in FORMATS:
+            raise ValueError(f"Unsupported image format: {image_format}")
+        ext, content_type = FORMATS[image_format]
 
         owner_folder = user_id if user_id else f"guest_{guest_device_id[:20]}"
         file_name = f"{owner_folder}/{uuid.uuid4()}{ext}"
@@ -283,14 +285,18 @@ def predict(
     if len(image_bytes) > MAX_UPLOAD_BYTES:
         return {"status": "error", "message": "Image is too large. Please upload a file under 10 MB."}
 
-    detected_format = "JPEG"  # Default safe fallback
+    detected_format = None
     try:
         pil_image = Image.open(io.BytesIO(image_bytes))
+        detected_format = (pil_image.format or "").upper()
+        if detected_format not in FORMATS:
+            return {
+                "status": "error",
+                "message": "Unsupported image format. Please upload a JPEG, PNG, or WebP image.",
+            }
         if pil_image.size[0] * pil_image.size[1] > MAX_IMAGE_PIXELS:
             return {"status": "error", "message": "Image dimensions are too large (maximum 25 megapixels)."}
         pil_image.load()
-        if pil_image.format:
-            detected_format = pil_image.format.upper()
     except Exception:
         return {"status": "error", "message": "Invalid image file uploaded."}
     # EXIF orientation fix + force RGB

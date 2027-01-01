@@ -35,7 +35,11 @@ def load_prediction_code():
         "resolve_user_id": Mock(return_value="test-user"),
         "supabase": Mock(),
         "uuid": uuid,
-        "FORMATS": {"JPEG": (".jpg", "image/jpeg")},
+        "FORMATS": {
+            "JPEG": (".jpg", "image/jpeg"),
+            "PNG": (".png", "image/png"),
+            "WEBP": (".webp", "image/webp"),
+        },
     }
     exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
     return namespace
@@ -207,6 +211,122 @@ class ScanSaveTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as caught:
             self.save()
         self.assertEqual(caught.exception.status_code, 503)
+
+
+class ImageFormatAllowlistTests(unittest.TestCase):
+    def setUp(self):
+        self.code = load_prediction_code()
+        self.client = TestClient(self.code["app"])
+
+    def make_image_bytes(self, fmt):
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), color=(120, 100, 80)).save(buf, format=fmt)
+        return buf.getvalue()
+
+    def submit_bytes(self, content, filename="test.img", content_type="application/octet-stream"):
+        with patch.object(httpx, "post", return_value=httpx.Response(
+            200, json={"success": True},
+            request=httpx.Request("POST", "https://challenges.cloudflare.com/turnstile/v0/siteverify"),
+        )):
+            return self.client.post(
+                "/api/predict",
+                data={"cf_turnstile_response": "fresh-token"},
+                files={"file": (filename, content, content_type)},
+            )
+
+    def test_unsupported_formats_are_rejected_before_decoding(self):
+        for fmt in ("GIF", "BMP", "TIFF", None):
+            with self.subTest(format=fmt):
+                image = Mock(size=(100, 100), format=fmt)
+                image.load.side_effect = RuntimeError("decode must not run for unsupported formats")
+                with patch.object(Image, "open", return_value=image):
+                    response = self.submit_bytes(b"fake-bytes", filename="fake.jpg", content_type="image/jpeg")
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json(), {
+                    "status": "error",
+                    "message": "Unsupported image format. Please upload a JPEG, PNG, or WebP image.",
+                })
+                image.load.assert_not_called()
+
+    def test_real_gif_disguised_as_jpeg_is_rejected(self):
+        gif_bytes = self.make_image_bytes("GIF")
+        response = self.submit_bytes(gif_bytes, filename="cat.jpg", content_type="image/jpeg")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {
+            "status": "error",
+            "message": "Unsupported image format. Please upload a JPEG, PNG, or WebP image.",
+        })
+
+    def test_allowed_formats_reach_decode_step(self):
+        for fmt in ("JPEG", "PNG", "WEBP"):
+            with self.subTest(format=fmt):
+                image_bytes = self.make_image_bytes(fmt)
+                loaded = []
+                real_open = Image.open
+
+                def spy_open(*args, **kwargs):
+                    img = real_open(*args, **kwargs)
+                    real_load = img.load
+
+                    def spy_load():
+                        loaded.append(img.format)
+                        return real_load()
+
+                    img.load = spy_load
+                    return img
+
+                class StopAfterDecode(RuntimeError):
+                    pass
+
+                self.code["ImageOps"] = Mock(exif_transpose=Mock(side_effect=StopAfterDecode))
+                self.code["val_transform"] = Mock(side_effect=StopAfterDecode)
+                with patch.object(Image, "open", side_effect=spy_open):
+                    with self.assertRaises(StopAfterDecode):
+                        self.submit_bytes(image_bytes)
+                self.assertEqual(loaded, [fmt])
+
+    def test_save_scan_rejects_unsupported_format_without_uploading(self):
+        with self.assertRaises(HTTPException) as caught:
+            self.code["save_scan"](
+                "test-user", None, "Upload",
+                [{"breed": "Beagle", "confidence": 0.8}],
+                b"gif-bytes",
+                image_format="GIF",
+            )
+        self.assertEqual(caught.exception.status_code, 503)
+        self.code["supabase"].storage.from_.assert_not_called()
+
+    def test_save_scan_uses_verified_extension_and_content_type(self):
+        expected = {
+            "JPEG": (".jpg", "image/jpeg"),
+            "PNG": (".png", "image/png"),
+            "WEBP": (".webp", "image/webp"),
+        }
+        for fmt, (ext, content_type) in expected.items():
+            with self.subTest(format=fmt):
+                supabase = self.code["supabase"]
+                supabase.storage.from_.return_value.upload.reset_mock()
+                supabase.storage.from_.return_value.upload.return_value.path = f"test-user/photo{ext}"
+                scan = Mock()
+                scan.insert.return_value.execute.return_value.data = [{"scan_id": "scan-1"}]
+                breed = Mock()
+                breed.select.return_value.in_.return_value.execute.return_value.data = [
+                    {"breed_name": "Beagle", "breed_id": "breed-1"}
+                ]
+                results = Mock()
+                supabase.table.side_effect = lambda name: {
+                    "scan": scan, "breed": breed, "scan_result": results
+                }[name]
+
+                self.code["save_scan"](
+                    "test-user", None, "Upload",
+                    [{"breed": "Beagle", "confidence": 0.8}],
+                    b"image-bytes",
+                    image_format=fmt,
+                )
+                upload_call = supabase.storage.from_.return_value.upload.call_args
+                self.assertTrue(upload_call.args[0].endswith(ext))
+                self.assertEqual(upload_call.kwargs["file_options"]["content-type"], content_type)
 
 
 if __name__ == "__main__":
